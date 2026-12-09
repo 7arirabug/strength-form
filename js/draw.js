@@ -30,7 +30,7 @@ function dot(ctx, p, radius, fill, border) {
 }
 
 export function paintOverlay(canvas, options) {
-  const { samples, analysis, rep, time, show, anchors, calibration, sourceWidth } = options;
+  const { samples, analysis, rep, time, show, anchors, calibration, sourceWidth, suggestion } = options;
   const { width, height } = canvas;
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, width, height);
@@ -83,6 +83,13 @@ export function paintOverlay(canvas, options) {
     const r = 9 * unit;
     stroke(ctx, [{ x: anchor.x - r, y: anchor.y }, { x: anchor.x + r, y: anchor.y }]);
     stroke(ctx, [{ x: anchor.x, y: anchor.y - r }, { x: anchor.x, y: anchor.y + r }]);
+  }
+  if (suggestion) {
+    ctx.strokeStyle = '#ffcb91';
+    ctx.lineWidth = 2 * unit;
+    const r = 11 * unit;
+    stroke(ctx, [{ x: suggestion.x - r, y: suggestion.y }, { x: suggestion.x + r, y: suggestion.y }]);
+    stroke(ctx, [{ x: suggestion.x, y: suggestion.y - r }, { x: suggestion.x, y: suggestion.y + r }]);
   }
   if (calibration && Math.abs(calibration.t - time) < .035) {
     ctx.strokeStyle = '#ffcb91';

@@ -1,9 +1,23 @@
-import { createTracker, follow, grayFrame } from './tracker.js';
-import { closestTime, distance } from './geometry.js';
+import { canFollow, createTracker, follow, grayFrame, mergeTracks } from './tracker.js';
+import { CLEAR, closestTime, distance, JOINTS, usable } from './geometry.js';
 import { getPoseModel, estimatePose } from './pose.js';
 import { seek } from './video.js';
 
 export const MAX_SECONDS = 45;
+
+function shoulderAt(pose, index) {
+  const point = pose?.[index];
+  return usable(point) && point.v >= CLEAR ? point : null;
+}
+
+function seedTracker(anchor, image, ratio, plateDiameter, pose) {
+  const shoulderIndex = JOINTS.shoulder
+    .filter(i => shoulderAt(pose, i))
+    .sort((a, b) => distance(pose[a], anchor) - distance(pose[b], anchor))[0];
+  const tracker = createTracker(anchor, image, ratio, plateDiameter, shoulderAt(pose, shoulderIndex));
+  if (tracker) tracker.shoulderIndex = shoulderIndex;
+  return tracker;
+}
 
 export async function scanVideo(video, options) {
   const { anchors, corrections, fps, plateDiameter, signal, progress, previous } = options;
@@ -43,17 +57,10 @@ export async function scanVideo(video, options) {
       if (earlier && Math.abs(earlier.t - frame.t) <= step * .7) frame.pose = earlier.pose?.slice() ?? null;
     }
     const anchor = anchorFrames.get(frame.i);
-    if (poseModel || anchor || forwardTracker?.misses < 5) {
+    if (poseModel || anchor || canFollow(forwardTracker)) {
       await seek(video, Math.min(video.duration - .001, frame.t + .28 / fps));
       signal.throwIfAborted();
       context.drawImage(video, 0, 0, canvas.width, canvas.height);
-      if (anchor || forwardTracker) {
-        const image = grayFrame(context, canvas.width, canvas.height);
-        if (anchor) {
-          forwardTracker = createTracker(anchor, image, ratio, plateDiameter);
-          frame.bar = { x: anchor.x, y: anchor.y, score: 1, manual: true };
-        } else frame.bar = follow(forwardTracker, image, ratio);
-      }
       if (poseModel) {
         try { frame.pose = estimatePose(poseModel, canvas, w, h, step); }
         catch (error) {
@@ -68,6 +75,13 @@ export async function scanVideo(video, options) {
       frame.pose = frame.pose ? [...frame.pose] : Array(33).fill(null);
       for (const [joint, p] of Object.entries(correction.joints)) frame.pose[joint] = p;
     }
+    if (anchor) {
+      forwardTracker = seedTracker(anchor, grayFrame(context, canvas.width, canvas.height), ratio, plateDiameter, frame.pose);
+      frame.bar = { x: anchor.x, y: anchor.y, score: 1, manual: true };
+    } else if (canFollow(forwardTracker)) {
+      frame.bar = follow(forwardTracker, grayFrame(context, canvas.width, canvas.height), ratio,
+        shoulderAt(frame.pose, forwardTracker.shoulderIndex));
+    }
     if (index % 4 === 0) {
       progress((index + 1) / total, 'Reading movement');
       await new Promise(resolve => setTimeout(resolve, 0));
@@ -79,19 +93,15 @@ export async function scanVideo(video, options) {
       signal.throwIfAborted();
       const frame = samples[index];
       const anchor = anchorFrames.get(frame.i);
-      if (anchor || backwardTracker?.misses < 5) {
+      if (anchor || canFollow(backwardTracker)) {
         await seek(video, Math.min(video.duration - .001, frame.t + .28 / fps));
         signal.throwIfAborted();
         context.drawImage(video, 0, 0, canvas.width, canvas.height);
         const image = grayFrame(context, canvas.width, canvas.height);
-        if (anchor) backwardTracker = createTracker(anchor, image, ratio, plateDiameter);
+        if (anchor) backwardTracker = seedTracker(anchor, image, ratio, plateDiameter, frame.pose);
         else {
-          const candidate = follow(backwardTracker, image, ratio);
-          if (candidate && frame.bar && distance(candidate, frame.bar) > 8 / ratio) {
-            // The passes disagree. Leave an explicit gap unless one match is markedly stronger.
-            frame.bar = Math.abs(candidate.score - frame.bar.score) > .16
-              ? (candidate.score > frame.bar.score ? candidate : frame.bar) : null;
-          } else if (candidate && (!frame.bar || candidate.score > frame.bar.score)) frame.bar = candidate;
+          const candidate = follow(backwardTracker, image, ratio, shoulderAt(frame.pose, backwardTracker.shoulderIndex));
+          frame.bar = mergeTracks(frame.bar, candidate, ratio);
         }
       }
       if (index % 4 === 0) {

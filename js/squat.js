@@ -1,4 +1,6 @@
 import { angle, apparentSide, CLEAR, distance, jointsAt, median, percent, usable } from './geometry.js';
+import { detectReps } from './reps.js';
+import { backwardDrift, concentricVelocity, strongBar } from './bar-measurements.js';
 
 export const SQUAT = {
   name: 'High-bar squat',
@@ -21,80 +23,69 @@ function measureFrame(joints, direction) {
     heel: [heel, toe].every(usable) ? toe.y - heel.y : null,
     toe: usable(toe) ? toe.y : null,
     hipX: usable(hip) ? hip.x : null,
+    hipY: usable(hip) ? hip.y : null,
   };
-}
-
-function detectReps(frames) {
-  const knees = frames.map(f => f.knee).filter(Number.isFinite).sort((a, b) => a - b);
-  const standing = knees[Math.floor(knees.length * .12)];
-  if (knees.length < 8 || standing > 48 || knees.at(-1) - standing < 38) return [];
-  const trigger = standing + 20;
-  const upright = standing + 13;
-  let start = null;
-  let lastStanding = null;
-  let peak = null;
-  let previous = null;
-  const reps = [];
-  for (const frame of frames) {
-    if (frame.knee === null) continue;
-    if (previous && frame.t - previous.t > .45) {
-      start = null;
-      lastStanding = null;
-    }
-    if (frame.knee <= upright) {
-      if (start && peak.knee >= standing + 40 && peak.t - start.t >= .25 && frame.t - peak.t >= .25) {
-        const bottomFrames = frames.filter(f => f.t > start.t && f.t < frame.t &&
-          f.knee >= peak.knee - 15 && Number.isFinite(f.depth));
-        const bottom = bottomFrames.reduce((best, f) => f.depth > best.depth ? f : best, peak);
-        reps.push({ start: start.t, end: frame.t, bottom: bottom.t, bottomFrame: bottom });
-      }
-      lastStanding = frame;
-      start = null;
-    } else if (start && frame.knee > peak.knee) {
-      peak = frame;
-    } else if (!start && lastStanding && frame.knee >= trigger) {
-      start = previous && previous.t > lastStanding.t ? previous : lastStanding;
-      peak = frame;
-    }
-    previous = frame;
-  }
-  return reps;
 }
 
 function trackQuality(points, count, manual) {
   if (!count || !points.length) return 'Unavailable';
-  const strong = points.filter(p => p.manual || p.score >= .82).length;
+  const strong = points.filter(strongBar).length;
   if (points.length / count < .8 || strong / points.length < .8) return 'Limited tracking';
   return manual ? 'Anchored path' : 'Good coverage';
 }
 
+// A persistent translation of both shoe endpoints is a review cue for a step.
+function footShift(pose, rep, direction) {
+  if (!rep.startKnown) return null;
+  const visible = pose.filter(f => [f.joints.heel, f.joints.toe].every(p => p?.v >= CLEAR));
+  const baseline = visible.filter(f => f.t < rep.ascentStart && f.t <= rep.start + .24);
+  if (baseline.length < 3) return null;
+  const heel = median(baseline.map(f => f.joints.heel.x));
+  const toe = median(baseline.map(f => f.joints.toe.x));
+  const width = Math.abs(toe - heel);
+  if (width < 10 || baseline.some(f => Math.abs(f.midfoot - (heel + toe) / 2) > width * .20)) return null;
+  let previous = null;
+  for (const f of visible) {
+    if (f.t < rep.ascentStart) continue;
+    const h = f.joints.heel.x - heel;
+    const t = f.joints.toe.x - toe;
+    if (Math.sign(h) === Math.sign(t) && Math.min(Math.abs(h), Math.abs(t)) >= width * .40) {
+      if (previous && f.t - previous.t <= .17 && Math.sign(previous.delta) === Math.sign(h)) {
+        return { time: previous.t, direction: direction ? Math.sign(h * direction) : 0 };
+      }
+      previous = { t: f.t, delta: h };
+    } else previous = null;
+  }
+  return null;
+}
+
 function characterizeRep(rep, frames, points, context) {
-  const { direction, midfoot, scale, leg, baselineHeel, baselineToe, footLength } = context;
+  const { direction, midfoot, scale, leg, baselineHeel, baselineToe, footLength, trackingStale } = context;
   const pose = frames.filter(f => f.t >= rep.start && f.t <= rep.end);
   const tracked = points.filter(f => f.t >= rep.start && f.t <= rep.end);
   const valid = tracked.filter(f => f.bar);
   const quality = trackQuality(valid.map(f => f.bar), tracked.length, valid.some(f => f.bar.manual));
-  const usablePath = quality === 'Good coverage' || quality === 'Anchored path';
+  const usablePath = !trackingStale && (quality === 'Good coverage' || quality === 'Anchored path');
   const sign = direction || 1;
   const displacement = midfoot === null ? [] : valid.map(f => (f.bar.x - midfoot) * sign);
   const forward = usablePath && direction && displacement.length ? Math.max(0, ...displacement) : null;
   const backward = usablePath && direction && displacement.length ? Math.max(0, ...displacement.map(x => -x)) : null;
   const excursion = usablePath && valid.length > 1
     ? Math.max(...valid.map(f => f.bar.x)) - Math.min(...valid.map(f => f.bar.x)) : null;
-  const ascent = valid.filter(f => f.t >= rep.bottom && f.t <= rep.end);
-  let forwardMost = -Infinity;
-  let drift = 0;
-  for (const { bar } of ascent) {
-    forwardMost = Math.max(forwardMost, bar.x * sign);
-    drift = Math.max(drift, forwardMost - bar.x * sign);
-  }
+  const ascent = rep.ascentStart === null ? [] : tracked.filter(f => f.t >= rep.ascentStart && f.t <= rep.ascentEnd);
+  const drift = usablePath ? backwardDrift(ascent, direction) : null;
+  const velocity = trackingStale ? { reason: 'needs-rescan' } : concentricVelocity(tracked, rep, scale);
+  const travelEdge = valid.length ? valid.reduce(([left, right], f) => [
+    f.bar.x < left.bar.x ? f : left, f.bar.x > right.bar.x ? f : right,
+  ], [valid[0], valid[0]]) : [];
+  const travelTime = travelEdge.length ? Math.max(...travelEdge.map(f => f.t)) : null;
   const nearBottom = pose.filter(f => Math.abs(f.t - rep.bottom) <= .32);
   const heelThreshold = footLength ? .18 * footLength : Infinity;
   const heels = nearBottom.filter(f => footLength && f.heel !== null && baselineHeel !== null &&
     Math.abs(f.toe - baselineToe) < heelThreshold && [f.joints.heel, f.joints.toe].every(p => p?.v >= CLEAR));
   const lifted = heels.filter(f => f.heel - baselineHeel > heelThreshold &&
     (baselineToe - baselineHeel) - f.joints.heel.y > heelThreshold);
-  const heelRise = heels.length >= 3 && lifted.some((f, index) => {
+  const heelEvent = lifted.find((f, index) => {
     const next = lifted[index + 1];
     const last = lifted[index + 2];
     return next && last && next.t - f.t <= .16 && last.t - next.t <= .16;
@@ -104,22 +95,29 @@ function characterizeRep(rep, frames, points, context) {
     ? hipPositions.map(f => (f.hipX - hipPositions[0].hipX) * direction) : [];
   const bottom = rep.bottomFrame;
   const depthQuality = [bottom.joints.hip, bottom.joints.knee].every(p => p?.v >= CLEAR) ? 'Visible' : 'Lower confidence';
-  const earlyAscent = pose.filter(f => f.t >= rep.bottom && f.t <= rep.bottom + .45 && f.torso !== null &&
+  const earlyAscent = rep.ascentStart === null ? [] : pose.filter(f => f.t >= rep.ascentStart &&
+    f.t <= Math.min(rep.ascentEnd, rep.ascentStart + .45) && f.torso !== null &&
     [f.joints.shoulder, f.joints.hip].every(p => p?.v >= CLEAR));
-  const torsoChange = earlyAscent.length >= 3 ? Math.max(...earlyAscent.map(f => f.torso)) - earlyAscent[0].torso : null;
+  const torsoPeak = earlyAscent.reduce((best, f) => !best || f.torso > best.torso ? f : best, null);
+  const torsoChange = earlyAscent.length >= 3 ? torsoPeak.torso - earlyAscent[0].torso : null;
+  const balance = rep.ascentStart === null ? null : footShift(pose, rep, direction);
+  const trackingTime = tracked.find(f => !strongBar(f.bar))?.t ?? null;
   return { ...rep, depth: bottom.depth, depthQuality, knee: bottom.knee, hip: bottom.hip,
-    ankle: bottom.ankle, torso: bottom.torso, descent: rep.bottom - rep.start, ascent: rep.end - rep.bottom,
+    ankle: bottom.ankle, torso: bottom.torso, descent: rep.startKnown ? rep.bottom - rep.start : null,
+    ascent: rep.ascentStart !== null && (rep.endReason === 'standing' || rep.reversalTime !== null)
+      ? rep.ascentEnd - rep.ascentStart : null,
     quality, coverage: percent(valid.length, tracked.length), excursion, forward, backward,
     hipForward: hipOffsets.length ? Math.max(...hipOffsets) : null,
     hipBackward: hipOffsets.length ? -Math.min(...hipOffsets) : null,
-    drift: usablePath && ascent.length >= 4 && direction ? drift : null,
-    heelRise, heelObserved: heels.length >= 3, torsoChange,
+    drift: drift?.distance ?? null, driftTime: drift?.time ?? null, velocity, travelTime, trackingTime,
+    heelRise: Boolean(heelEvent), heelTime: heelEvent?.t ?? null, heelObserved: heels.length >= 3,
+    torsoChange, torsoTime: torsoPeak?.t ?? null, balance,
     driftThreshold: scale ? 3 / scale : (leg ? leg * .055 : Infinity),
   };
 }
 
 export function analyzeSquat(samples, settings) {
-  const { view, facing, side, scale, manualMidfoot } = settings;
+  const { view, facing, side, scale, manualMidfoot, trackingStale } = settings;
   const selectedSide = side === 'auto' ? apparentSide(samples) : side === 'left' ? 0 : 1;
   const joints = samples.map((_, index) => jointsAt(samples, index, selectedSide));
   const feet = joints.filter(j => usable(j.heel) && usable(j.toe));
@@ -139,11 +137,11 @@ export function analyzeSquat(samples, settings) {
   const leg = median(joints.filter(j => [j.hip, j.knee, j.ankle].every(usable))
     .map(j => distance(j.hip, j.knee) + distance(j.knee, j.ankle)));
   const context = {
-    direction: view ? direction : 0, midfoot, scale,
+    direction: view ? direction : 0, midfoot, scale, trackingStale,
     leg, footLength: stableFeet && visibleFeet.length >= 4 ? footLength : null,
     baselineHeel: median(visibleFeet.map(f => f.heel)), baselineToe: median(visibleFeet.map(f => f.toe)),
   };
-  const reps = view ? detectReps(frames).map(rep => characterizeRep(rep, frames, samples, context)) : [];
+  const reps = view ? detectReps(frames, leg).map(rep => characterizeRep(rep, frames, samples, context)) : [];
   const bar = samples.filter(f => f.bar);
   const coverage = percent(bar.length, samples.length);
   return { reps, frames, side: selectedSide, direction: context.direction, midfoot, leg,
@@ -154,32 +152,47 @@ export function observations(analysis, rep) {
   const notes = [];
   const { reps, scale, leg } = analysis;
   if (!rep) return notes;
+  if (rep.status === 'aborted') notes.push({ type: 'review', title: 'Shallow attempt',
+    detail: 'The lifter returned upright after a short descent. Review whether the shorter range was intentional.', time: rep.bottom });
+  if (rep.reversalTime !== null) notes.push({ type: 'review',
+    title: rep.status === 'interrupted' ? 'Possible failed ascent' : 'Ascent reversed before standing',
+    detail: 'The knees bent again and the hips dropped after an initial rise. Review the reversal.', time: rep.reversalTime });
+  if (rep.stallTime !== null) notes.push({ type: 'review', title: 'Ascent stalled',
+    detail: 'The lifter stopped rising while still below standing. Review the pause and the end of the clip.', time: rep.stallTime });
+  if (rep.status === 'incomplete') notes.push({ type: 'limited', title: 'Incomplete rep',
+    detail: rep.endReason === 'tracking-gap' ? 'Pose tracking was lost before the outcome was visible.'
+      : !rep.startKnown && rep.endReason === 'standing' ? 'The clip starts after the descent began. Review the visible portion.'
+      : 'The clip ends before a standing finish was confirmed.',
+    time: rep.endReason === 'standing' ? rep.start : rep.end });
+  if (rep.balance) notes.push({ type: 'review', title: 'Possible balance adjustment',
+    detail: rep.balance.direction < 0 ? 'The visible foot shifted backward during the ascent. Check whether the lifter stepped to regain balance.'
+      : 'The visible foot shifted during the ascent. Review foot placement and balance.', time: rep.balance.time });
   const length = (v) => scale ? `${(v * scale).toFixed(1)} cm` : `${Math.round(v)} px`;
   if (rep.drift !== null && rep.drift > rep.driftThreshold) {
     notes.push({ type: 'review', title: 'Bar moved backward on ascent',
-      detail: `The plate center moved ${length(rep.drift)} toward your heels. Review the ascent against the midfoot line.`, time: rep.bottom });
+      detail: `The plate center moved ${length(rep.drift)} toward your heels. Review the point of greatest backward displacement.`, time: rep.driftTime });
   }
   if (rep.heelRise) notes.push({ type: 'review', title: 'Possible heel rise',
-    detail: 'The heel lifted relative to the toe near the bottom. Check the foot in the video to confirm.', time: rep.bottom });
+    detail: 'The heel lifted relative to the toe near the bottom. Check the foot in the video to confirm.', time: rep.heelTime });
   if (rep.torsoChange > 12) notes.push({ type: 'review', title: 'Torso leaned farther forward',
-    detail: `Forward lean increased about ${Math.round(rep.torsoChange)}° early in the ascent. Review whether the hips rose ahead of the chest.`, time: rep.bottom });
-  const earlier = reps.slice(0, reps.indexOf(rep));
+    detail: `Forward lean increased about ${Math.round(rep.torsoChange)}° early in the ascent. Review whether the hips rose ahead of the chest.`, time: rep.torsoTime });
+  const earlier = reps.slice(0, reps.indexOf(rep)).filter(r => r.status === 'complete');
   const priorDepth = median(earlier.filter(r => r.depthQuality === 'Visible').map(r => r.depth));
-  if (priorDepth !== null && rep.depthQuality === 'Visible' && leg && priorDepth - rep.depth > leg * .07) {
+  if (rep.status === 'complete' && priorDepth !== null && rep.depthQuality === 'Visible' && leg && priorDepth - rep.depth > leg * .07) {
     notes.push({ type: 'review', title: 'Depth decreased',
       detail: 'The hip finished higher relative to the knee than in earlier reps. Compare the bottom frames.', time: rep.bottom });
   }
   const priorTravel = median(earlier.map(r => r.excursion));
-  if (priorTravel !== null && rep.excursion !== null && leg && rep.excursion - priorTravel > leg * .055) {
+  if (rep.status === 'complete' && priorTravel !== null && rep.excursion !== null && leg && rep.excursion - priorTravel > leg * .055) {
     notes.push({ type: 'review', title: 'Horizontal travel increased',
-      detail: `The plate traveled ${length(rep.excursion - priorTravel)} farther sideways than the median earlier rep.`, time: rep.bottom });
+      detail: `The plate traveled ${length(rep.excursion - priorTravel)} farther sideways than the median earlier rep.`, time: rep.travelTime });
   }
   if (rep.depthQuality === 'Visible' && rep.depth !== null && leg && Math.abs(rep.depth) > leg * .02) {
     notes.push({ type: 'measured', title: rep.depth > 0 ? 'Hip center below knee' : 'Hip center above knee',
       detail: 'Based on the projected joint centers at the bottom of this rep.', time: rep.bottom });
   }
   if (rep.quality === 'Limited tracking' || rep.quality === 'Unavailable') notes.push({ type: 'limited', title: 'Bar tracking is incomplete',
-    detail: 'Review the gaps and add a plate-center correction before judging horizontal travel.', time: rep.bottom });
+    detail: 'Review the gaps and add a plate-center correction before judging horizontal travel.', time: rep.trackingTime });
   if (rep.depthQuality !== 'Visible') notes.push({ type: 'limited', title: 'Bottom landmarks are uncertain',
     detail: 'Check the hip and knee overlay or correct the points on the bottom frame.', time: rep.bottom });
   return notes;

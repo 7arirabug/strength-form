@@ -1,9 +1,13 @@
 import { icon } from './icons.js';
 import { scanVideo, MAX_SECONDS } from './analyze.js';
-import { closestTime, clamp, distance, JOINTS, median } from './geometry.js';
+import { angle, apparentSide, CLEAR, closestTime, clamp, distance, JOINTS, median, usable } from './geometry.js';
 import { SQUAT, observations } from './squat.js';
 import { chartData, paintOverlay, plot } from './draw.js';
 import { measureFrameRate, seek, waitVideo } from './video.js';
+import { strongBar } from './bar-measurements.js';
+import { suggestPlateCenter } from './plate-center.js';
+import { grayFrame } from './tracker.js';
+import { getPoseModel, estimatePose } from './pose.js';
 import { deleteLift, getBlob, getLift, listLifts, saveLift } from './storage.js';
 
 const $ = id => document.getElementById(id);
@@ -71,13 +75,22 @@ const degree = value => Number.isFinite(value) ? `${Math.round(value)}°` : '—
 const seconds = value => Number.isFinite(value) ? `${value.toFixed(2)} s` : '—';
 const length = (value, scale = state.analysis.scale) => Number.isFinite(value)
   ? scale ? `${(value * scale).toFixed(1)} cm` : `${Math.round(value)} px` : '—';
+const repLabel = { complete: 'Complete', incomplete: 'Incomplete', aborted: 'Shallow attempt', interrupted: 'Interrupted ascent' };
+const velocityLabel = {
+  'needs-calibration': 'Calibrate the plate to estimate velocity',
+  'incomplete-ascent': 'Ascent boundaries are uncertain',
+  'limited-tracking': 'Continuous, confident plate tracking needed',
+  'no-clear-rise': 'Vertical rise is too small to estimate',
+  'needs-rescan': 'Analyze again after tracking edits',
+};
+const speed = value => Number.isFinite(value) ? `${value.toFixed(2)} m/s` : '—';
 const currentRep = () => state.analysis.reps[state.repIndex] ?? null;
 const duration = () => Number.isFinite(video.duration) ? video.duration : state.source?.duration ?? 0;
 const busy = () => state.loading || Boolean(state.controller);
 const videoReady = () => Boolean(state.source?.playable && video.readyState >= 1 && video.videoWidth);
 
 function refreshAnalysis() {
-  state.analysis = SQUAT.measure(state.samples, state.settings);
+  state.analysis = SQUAT.measure(state.samples, { ...state.settings, trackingStale: state.stale });
   if (state.repIndex >= state.analysis.reps.length) state.repIndex = -1;
   updateResults();
   paint();
@@ -112,7 +125,7 @@ function paint() {
   paintOverlay(overlay, {
     samples: state.samples, analysis: state.analysis, rep: currentRep(),
     time: video.currentTime, show: state.show, anchors: state.anchors,
-    calibration: state.calibration, sourceWidth: video.videoWidth,
+    calibration: state.calibration, sourceWidth: video.videoWidth, suggestion: state.point?.suggestion,
   });
   const dur = duration();
   $('timeline').value = dur ? Math.round(video.currentTime / dur * 1000) : 0;
@@ -160,7 +173,7 @@ function repButton(title, index) {
   button.onclick = () => {
     state.repIndex = index;
     updateResults();
-    if (index >= 0 && videoReady()) jump(state.analysis.reps[index].bottom);
+    if (index >= 0 && videoReady()) reviewFrame(state.analysis.reps[index].bottom);
     else paint();
     $('reps').children[index + 1]?.focus({ preventScroll: true });
   };
@@ -172,10 +185,12 @@ function updateResults() {
   const rep = currentRep();
   const selector = $('reps');
   selector.replaceChildren();
-  if (reps.length) selector.append(repButton('All reps', -1), ...reps.map((_, index) => repButton(`Rep ${index + 1}`, index)));
-  else selector.append(make('span', 'no-reps', state.samples.length ? 'No confirmed full reps' : 'Reps appear after analysis'));
-  $('rep-subtitle').textContent = rep ? 'At the bottom of the squat'
-    : reps.length ? `${reps.length} reps · set medians` : 'Side-view measurements';
+  const completed = reps.filter(r => r.status === 'complete');
+  if (reps.length) selector.append(repButton('All reps', -1), ...reps.map((r, index) =>
+    repButton(`Rep ${index + 1}${r.status === 'complete' ? '' : ` · ${repLabel[r.status]}`}`, index)));
+  else selector.append(make('span', 'no-reps', state.samples.length ? 'No clear squat attempts' : 'Reps appear after analysis'));
+  $('rep-subtitle').textContent = rep ? (rep.status === 'complete' ? 'At the bottom of the squat' : repLabel[rep.status])
+    : reps.length ? `${reps.length} attempts · ${completed.length} complete` : 'Side-view measurements';
   const pool = rep ? [rep] : reps;
   const data = key => median(pool.map(r => r[key]));
   const depth = data('depth');
@@ -193,16 +208,24 @@ function updateResults() {
     card.append(make('div', 'metric-label', label), make('div', 'metric-value', value), make('div', 'metric-hint', hint));
     return card;
   }));
-  const depthRange = reps.length > 1 && reps.every(r => r.depthQuality === 'Visible' && r.depth !== null)
-    ? Math.max(...reps.map(r => r.depth)) - Math.min(...reps.map(r => r.depth)) : null;
+  const depthRange = completed.length > 1 && completed.every(r => r.depthQuality === 'Visible' && r.depth !== null)
+    ? Math.max(...completed.map(r => r.depth)) - Math.min(...completed.map(r => r.depth)) : null;
+  const velocities = (rep ? [rep] : completed).map(r => r.velocity).filter(v => Number.isFinite(v?.average) && (rep || !v.partial));
+  const velocityStatus = rep
+    ? velocityLabel[rep.velocity?.reason] ?? (rep.velocity?.partial ? 'Observed rise before reversal' : 'Estimated vertical velocity')
+    : velocities.length ? `Median of ${velocities.length} measured ${velocities.length === 1 ? 'rep' : 'reps'}`
+      : state.analysis.scale ? 'No complete reps with reliable velocities' : velocityLabel['needs-calibration'];
   const secondary = [
     ['Hip flexion', degree(data('hip'))], ['Ankle dorsiflexion', degree(data('ankle'))],
-    ['Descent', seconds(data('descent'))], ['Ascent', seconds(data('ascent'))],
+    ['Descent', seconds(data('descent'))], [rep?.reversalTime != null ? 'Rise before reversal' : 'Ascent', seconds(data('ascent'))],
+    ['Avg. concentric velocity', speed(median(velocities.map(v => v.average)))],
+    ['Peak concentric velocity', speed(median(velocities.map(v => v.peak)))],
+    ['Velocity basis', velocityStatus],
     ['Forward of midfoot', length(data('forward'))], ['Behind midfoot', length(data('backward'))],
     ['Backward travel on ascent', length(data('drift'))],
     ['Hip forward from start', length(data('hipForward'), null)], ['Hip backward from start', length(data('hipBackward'), null)],
     ['Heel rise near bottom', pool.some(r => r.heelRise) ? 'Possible' : pool.length && pool.every(r => r.heelObserved) ? 'No clear rise' : 'Uncertain'],
-    ['Depth range across set', length(depthRange)],
+    ['Depth range · completed reps', length(depthRange)],
     ['Plate tracking coverage', state.samples.length ? `${rep?.coverage ?? state.analysis.coverage}% · ${rep?.quality ?? state.analysis.quality}` : '—'],
   ];
   $('secondary-metrics').replaceChildren(...secondary.flatMap(([label, value]) => [make('dt', '', label), make('dd', '', value)]));
@@ -215,9 +238,9 @@ function updateResults() {
   if (!state.settings.view && state.samples.length) notes.unshift({ type: 'limited', title: 'Confirm the camera angle',
     detail: 'Use Tracking tools to confirm a level, side-on view before interpreting joint measurements.' });
   if (!notes.length) notes.push(state.samples.length ? {
-    type: 'limited', title: reps.length ? 'Review individual reps' : 'Full reps could not be separated',
+    type: 'limited', title: reps.length ? 'Review individual reps' : 'No clear squat attempts',
     detail: reps.length ? 'Select a repetition to see the observations and jump to its bottom frame.'
-      : 'Use a side-on clip with a clear standing position before and after each rep.',
+      : 'Review landmark visibility and use a side-on clip that shows the movement clearly.',
   } : {
     type: 'limited', title: 'Ready to analyze',
     detail: 'Mark the near plate center in Tracking tools, then run the analysis.',
@@ -227,13 +250,14 @@ function updateResults() {
     const symbol = make('i', 'note-icon');
     symbol.innerHTML = icon(note.type === 'measured' ? 'check' : note.type === 'review' ? 'warning' : 'info');
     const words = make('span');
-    words.append(make('strong', 'note-title', note.title), make('span', 'note-detail', note.detail));
+    const detail = Number.isFinite(note.time) ? `${note.detail} · ${stamp(note.time)}` : note.detail;
+    words.append(make('strong', 'note-title', note.title), make('span', 'note-detail', detail));
     item.append(symbol, words);
     if (item.tagName === 'BUTTON') {
       const arrow = make('i', 'note-arrow');
       arrow.innerHTML = icon('arrow');
       item.append(arrow);
-      item.onclick = () => jump(note.time);
+      item.onclick = () => reviewFrame(note.time);
     }
     return item;
   }));
@@ -386,6 +410,11 @@ function jump(time) {
   video.currentTime = clamp(time, 0, Math.max(0, duration() - .001));
   paint();
 }
+function reviewFrame(time) {
+  // Mobile WebKit can defer decoding while an inline video is outside the viewport.
+  stage.scrollIntoView({ block: 'nearest' });
+  jump(time);
+}
 function step(amount) {
   const index = Math.floor(video.currentTime * state.fps + .001) + amount;
   jump((Math.max(0, index) + .28) / state.fps);
@@ -401,6 +430,7 @@ function updateTools() {
   const rate = state.estimated ? ' Frame rate is estimated. Enter the recording rate if known.' : '';
   $('tools-status').textContent = `${count ? `${count} plate ${count === 1 ? 'point' : 'points'} marked.` : 'Mark the plate center on a clear frame to trace the bar.'}${rate}`;
   $('undo-point').disabled = !state.edits.length;
+  $('suggest-bar').disabled = !videoReady() || busy();
   $('run-analysis').disabled = !videoReady() || busy() || duration() > MAX_SECONDS;
   if (duration() > MAX_SECONDS) $('tools-status').textContent = `Trim the clip to ${MAX_SECONDS} seconds to run analysis.`;
 }
@@ -445,7 +475,8 @@ function stopMarking() {
   $('point-instruction').hidden = true;
 }
 
-function startMarking(type) {
+function startMarking(type, suggestion = null) {
+  if (busy() || !videoReady() || video.seeking) return;
   const time = Math.floor(video.currentTime * state.fps + .001) / state.fps;
   let detail = '';
   let center;
@@ -462,20 +493,84 @@ function startMarking(type) {
       return;
     } else detail = 'Tap the outer rim of the same plate.';
   }
-  if (type === 'bar') detail = 'Tap the center of the near plate.';
+  if (type === 'bar') detail = suggestion
+    ? 'Check the suggested crosshair. Tap the actual plate center to confirm or correct it.'
+    : 'Tap the center of the near plate.';
   if (type === 'foot') detail = 'Tap midway between heel and toe of the planted foot.';
   const joint = $('joint-select').value;
   if (type === 'joint') detail = `Tap the ${joint} on the selected body side.`;
-  state.point = { type, time, center, joint, diameter: Number($('plate-size').value) };
+  state.point = { type, time, center, joint, suggestion, diameter: Number($('plate-size').value) };
   closeDialog(tools);
   overlay.classList.add('marking');
   const close = make('button', 'icon-button');
   close.setAttribute('aria-label', 'Cancel point selection');
   close.innerHTML = icon('x');
-  close.onclick = stopMarking;
+  close.onclick = () => { stopMarking(); paint(); };
   $('point-instruction').replaceChildren(make('span', '', detail), close);
   $('point-instruction').hidden = false;
   stage.scrollIntoView({ block: 'nearest' });
+  paint();
+}
+
+async function suggestCenter() {
+  if (busy() || !videoReady() || video.seeking) return;
+  const position = video.currentTime;
+  const side = $('body-side').value;
+  const button = $('suggest-bar');
+  const status = $('tools-status');
+  if (!$('side-view').checked) {
+    status.textContent = 'Confirm a level side-on view before asking for a plate suggestion.';
+    $('side-view').focus();
+    return;
+  }
+  const controls = [...tools.querySelectorAll('button:not(.close-dialog)')].filter(el => !el.disabled);
+  for (const control of controls) control.disabled = true;
+  status.textContent = 'Looking for a clear circular plate on this frame…';
+  state.loading = true;
+  setButtons();
+  let suggestion = null;
+  try {
+    const ratio = Math.min(1, 416 / Math.max(video.videoWidth, video.videoHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(video.videoWidth * ratio);
+    canvas.height = Math.round(video.videoHeight * ratio);
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const sample = closestTime(state.samples, position);
+    const pose = sample?.pose && Math.abs(sample.t - position) <= .075
+      ? sample.pose : estimatePose(await getPoseModel(), canvas, video.videoWidth, video.videoHeight, .08);
+    const index = side === 'auto' ? apparentSide([{ pose }]) : side === 'left' ? 0 : 1;
+    const shoulder = pose?.[JOINTS.shoulder[index]];
+    const hip = pose?.[JOINTS.hip[index]];
+    const knee = pose?.[JOINTS.knee[index]];
+    const ankle = pose?.[JOINTS.ankle[index]];
+    const heel = pose?.[JOINTS.heel[index]];
+    const toe = pose?.[JOINTS.toe[index]];
+    const facing = $('facing').value;
+    const footAxis = usable(heel) && usable(toe) ? toe.x - heel.x : 0;
+    const direction = facing === 'left' ? -1 : facing === 'right' ? 1 : Math.abs(footAxis) >= 6 ? Math.sign(footAxis) : 0;
+    const upright = angle(hip, knee, ankle) >= 145;
+    if (shoulder?.v >= CLEAR && hip?.v >= CLEAR && direction && upright) {
+      const local = p => ({ x: p.x * ratio, y: p.y * ratio });
+      const reference = Number.isFinite(sample?.t) && Math.abs(sample.t - position) < .045 && strongBar(sample.bar)
+        ? local(sample.bar) : null;
+      const match = suggestPlateCenter(grayFrame(ctx, canvas.width, canvas.height), local(shoulder),
+        state.calibration?.radius * ratio, { direction, torsoLength: distance(shoulder, hip) * ratio, reference });
+      if (match) suggestion = { x: match.x / ratio, y: match.y / ratio };
+    }
+  } catch (error) {
+    console.warn('Plate suggestion unavailable', error);
+  } finally {
+    state.loading = false;
+    for (const control of controls) control.disabled = false;
+    setButtons();
+  }
+  if (!tools.open || Math.abs(video.currentTime - position) > .05) return;
+  if (suggestion) startMarking('bar', suggestion);
+  else {
+    status.textContent = 'No clear plate center. Try a clear standing frame or mark it manually.';
+    button.focus();
+  }
 }
 
 function markPoint(event) {
@@ -641,27 +736,32 @@ function download(data, type, filename) {
 
 function exportMeasurements(format) {
   const record = exportRecord ?? recordCurrent();
-  const analysis = SQUAT.measure(record.samples, record.settings);
+  const analysis = SQUAT.measure(record.samples, { ...record.settings, trackingStale: record.stale });
   const { reps, frames, midfoot, scale, direction, coverage, quality } = analysis;
   const filename = `barline-${record.date ?? 'analysis'}.${format}`;
   if (format === 'json') {
-    const repSummaries = reps.map(({ bottomFrame, ...r }) => r);
+    const repSummaries = reps.map(({ bottomFrame, ...r }, i) => ({ ...r, observations: observations(analysis, reps[i]) }));
     download(JSON.stringify({ ...record, analysis: { reps: repSummaries, midfoot, scale, direction, coverage, quality } }, null, 2),
       'application/json', filename);
   } else {
     const columns = ['time_s', 'rep', 'plate_x_px', 'plate_y_px', 'plate_match', 'plate_manual',
       'midfoot_x_px', 'horizontal_from_midfoot_px', 'horizontal_from_midfoot_cm', 'depth_below_knee_px',
-      'knee_flex_deg', 'hip_flex_deg', 'torso_inclination_deg', 'ankle_dorsiflex_deg', 'heel_above_toe_px', 'hip_x_px'];
+      'knee_flex_deg', 'hip_flex_deg', 'torso_inclination_deg', 'ankle_dorsiflex_deg', 'heel_above_toe_px', 'hip_x_px',
+      'rep_status', 'rep_avg_concentric_m_s', 'rep_peak_concentric_m_s', 'rep_peak_velocity_time_s', 'rep_velocity_partial'];
     const rows = record.samples.map((f, index) => {
-      const rep = reps.findIndex(r => f.t >= r.start && f.t <= r.end);
+      const indexInSet = reps.findIndex(r => f.t >= r.start && f.t <= r.end);
+      const rep = reps[indexInSet];
+      const velocity = rep?.velocity;
       const b = f.bar;
       const frame = frames[index];
       const drift = b && midfoot !== null && direction ? (b.x - midfoot) * direction : null;
       const view = record.settings.view;
-      const row = [f.t, rep < 0 ? null : rep + 1, b?.x, b?.y, b?.score, b ? Number(Boolean(b.manual)) : null,
+      const row = [f.t, rep ? indexInSet + 1 : null, b?.x, b?.y, b?.score, b ? Number(Boolean(b.manual)) : null,
         midfoot, drift, drift !== null && scale ? drift * scale : null, view ? frame.depth : null,
-        view ? frame.knee : null, view ? frame.hip : null, view ? frame.torso : null, view ? frame.ankle : null, view ? frame.heel : null, view ? frame.hipX : null];
-      return row.map(value => Number.isFinite(value) ? Number(value.toFixed(5)) : '').join(',');
+        view ? frame.knee : null, view ? frame.hip : null, view ? frame.torso : null, view ? frame.ankle : null, view ? frame.heel : null, view ? frame.hipX : null,
+        rep?.status, velocity?.average, velocity?.peak, velocity?.peakTime,
+        velocity?.partial == null ? null : Number(velocity.partial)];
+      return row.map(value => typeof value === 'string' ? value : Number.isFinite(value) ? Number(value.toFixed(5)) : '').join(',');
     });
     download([columns.join(','), ...rows].join('\r\n'), 'text/csv;charset=utf-8', filename);
   }
@@ -798,12 +898,13 @@ function compareSessions() {
   if (selected.length !== 2) return;
   clearComparison();
   const generation = comparisonGeneration;
-  const analysis = selected.map(s => SQUAT.measure(s.samples, s.settings));
+  const analysis = selected.map(s => SQUAT.measure(s.samples, { ...s.settings, trackingStale: s.stale }));
   const box = $('comparison-results');
   const table = make('table', 'comparison-table');
   const rows = [
     ['Measurement', ...selected.map(s => `${s.date}${s.weight !== null ? ` · ${s.weight} kg` : ''}`)],
-    ['Detected reps', ...analysis.map(a => a.reps.length)],
+    ['Detected attempts', ...analysis.map(a => a.reps.length)],
+    ['First attempt', ...analysis.map(a => repLabel[a.reps[0]?.status] ?? '—')],
     ['Knee flexion', ...analysis.map(a => degree(a.reps[0]?.knee))],
     ['Torso inclination', ...analysis.map(a => degree(a.reps[0]?.torso))],
     ['Bar travel', ...analysis.map(a => length(a.reps[0]?.excursion, a.scale))],
@@ -821,7 +922,7 @@ function compareSessions() {
   const hasData = data.some(points => points.some(Boolean));
   const description = make('p', 'dialog-note', calibrated ? 'Calibrated plate displacement from midfoot (cm).'
     : hasData ? 'Knee flexion comparison (degrees). Calibrate both clips and set midfoot to compare distance on one scale.'
-    : 'Two readable, completed repetitions are needed for a movement comparison.');
+    : 'Each set needs a visible squat attempt to compare movement.');
   const legend = make('div', 'chart-legend');
   const color = ['#d85e35', '#398569'];
   for (const [i, s] of selected.entries()) {
@@ -894,6 +995,7 @@ for (const name of Object.keys(state.show)) {
   };
 }
 $('mark-bar').onclick = () => startMarking('bar');
+$('suggest-bar').onclick = () => void suggestCenter();
 $('mark-rim').onclick = () => startMarking('rim');
 $('mark-foot').onclick = () => startMarking('foot');
 $('mark-joint').onclick = () => startMarking('joint');
@@ -936,7 +1038,7 @@ for (const name of ['seeked', 'loadeddata', 'timeupdate']) video.addEventListene
 window.addEventListener('hashchange', updateRoute);
 window.addEventListener('keydown', event => {
   if (event.key === 'Escape' && stage.classList.contains('expanded')) $('expand').click();
-  if (event.key === 'Escape' && state.point) stopMarking();
+  if (event.key === 'Escape' && state.point) { stopMarking(); paint(); }
   if (document.querySelector('dialog[open]') || $('analyzer-page').hidden
     || /^(INPUT|SELECT|BUTTON|TEXTAREA|A|SUMMARY)$/.test(event.target.tagName) || busy()) return;
   if (event.key === ' ') { event.preventDefault(); togglePlayback(); }
