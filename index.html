@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f6f7f3">
+  <meta name="description" content="A local video analyzer for squat technique and barbell tracking.">
+  <title>Barline — Squat analysis</title>
+  <link rel="icon" href="./media/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./css/app.css">
+  <script type="module" src="./js/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="top-inner">
+      <a class="brand" href="#analyzer" aria-label="Barline analyzer"><img src="./media/mark.svg" alt="" width="34" height="34"><span>barline<span class="brand-dot">.</span></span></a>
+      <nav aria-label="Main navigation">
+        <a id="nav-analyzer" class="nav-link" href="#analyzer" aria-current="page"><i data-icon="activity"></i> Analyzer</a>
+        <a id="nav-sessions" class="nav-link" href="#sessions"><i data-icon="library"></i> Sessions</a>
+      </nav>
+      <span class="local"><i data-icon="shield"></i><span>On-device analysis</span></span>
+    </div>
+  </header>
+
+  <main>
+    <section id="analyzer-page">
+      <div class="intro">
+        <div>
+          <div class="eyebrow"><span></span> BARBELL <span class="crumb">/</span> HIGH BAR</div>
+          <h1>Squat analyzer<span class="accent">.</span></h1>
+          <p>Review your depth, bar path, and consistency from a side-view video.</p>
+        </div>
+        <div class="intro-actions">
+          <button class="button secondary" id="camera-help"><i data-icon="camera"></i> Filming guide</button>
+          <button class="button primary upload-trigger"><i data-icon="upload"></i> Upload video</button>
+          <input type="file" id="upload" accept="video/*,.mov,.mp4,.m4v,.webm" hidden>
+        </div>
+      </div>
+
+      <div class="workbench" id="drop-zone">
+        <div class="left-column">
+          <section class="panel clip-panel" aria-labelledby="clip-title">
+            <div class="panel-head clip-head">
+              <span class="panel-icon"><i data-icon="film"></i></span>
+              <div class="clip-name">
+                <h2 id="clip-title">Sample squat</h2>
+                <p id="clip-meta">High-bar back squat <span>·</span> Side view</p>
+              </div>
+              <button id="sample-button" class="button small secondary"><i data-icon="rotate"></i> Load sample</button>
+              <span id="clip-tag" class="clip-tag">SAMPLE CLIP</span>
+            </div>
+
+            <div class="stage" id="stage">
+              <div class="frame" id="frame">
+                <video id="video" muted playsinline preload="auto" poster="./media/sample-poster.webp" aria-label="Squat video"></video>
+                <canvas id="overlay" aria-label="Video analysis overlay"></canvas>
+              </div>
+              <span class="stage-side"><span></span> SIDE VIEW</span>
+              <button class="stage-full icon-button" id="expand" title="Expand video" aria-label="Expand video"><i data-icon="expand"></i></button>
+              <div class="progress-box" id="progress-box" hidden>
+                <span id="progress-label">Reading movement</span>
+                <progress id="progress" max="1" value="0"></progress>
+                <button class="button small" id="cancel-scan" type="button">Cancel</button>
+              </div>
+            </div>
+
+            <div id="point-instruction" class="point-instruction" hidden></div>
+            <div class="transport">
+              <div class="timeline-line">
+                <span class="time" id="current-time">0:00.00</span>
+                <input id="timeline" class="timeline" type="range" min="0" max="1000" value="0" aria-label="Video timeline">
+                <span class="time" id="total-time">0:07.88</span>
+              </div>
+              <div class="transport-row">
+                <div class="play-controls">
+                  <button class="icon-button secondary" id="prev-frame" title="Previous frame (←)" aria-label="Previous frame"><i data-icon="previous"></i></button>
+                  <button class="icon-button play" id="play" title="Play video (Space)" aria-label="Play video"><i data-icon="play"></i></button>
+                  <button class="icon-button secondary" id="next-frame" title="Next frame (→)" aria-label="Next frame"><i data-icon="next"></i></button>
+                </div>
+                <div class="speed" id="speed" role="group" aria-label="Playback speed">
+                  <button data-speed=".25" aria-pressed="false">0.25×</button>
+                  <button data-speed=".5" aria-pressed="false">0.5×</button>
+                  <button data-speed="1" aria-pressed="true">1×</button>
+                </div>
+              </div>
+            </div>
+            <div class="overlay-toolbar" aria-label="Video overlays">
+              <div class="overlay-options">
+                <button class="overlay-button" id="skeleton-toggle" aria-pressed="true"><i data-icon="skeleton"></i> Skeleton</button>
+                <button class="overlay-button" id="path-toggle" aria-pressed="true"><span class="swatch orange"></span> Bar path</button>
+                <button class="overlay-button" id="midfoot-toggle" aria-pressed="true"><span class="swatch dotted"></span> Midfoot</button>
+              </div>
+              <button class="button small secondary" id="tracking-tools"><i data-icon="crosshair"></i> Tracking tools</button>
+            </div>
+          </section>
+
+          <section class="panel graph-panel" aria-labelledby="graph-title">
+            <div class="panel-head">
+              <span class="panel-icon graph-icon"><i data-icon="chart"></i></span>
+              <div><h2 id="graph-title">Movement curves</h2><p id="graph-subtitle">Plate center against the midfoot reference</p></div>
+              <label class="sr-only" for="graph-mode">Measurement to chart</label>
+              <select id="graph-mode" class="compact trailing">
+                <option value="bar">Bar displacement</option>
+                <option value="path">Bar trajectory</option>
+                <option value="knee">Knee flexion</option>
+                <option value="hip">Hip flexion</option>
+                <option value="torso">Torso inclination</option>
+                <option value="ankle">Ankle dorsiflexion</option>
+                <option value="hipX">Hip displacement</option>
+              </select>
+            </div>
+            <div class="graph-body">
+              <canvas id="chart" role="img" aria-label="Plot of movement across the selected repetitions"></canvas>
+              <p id="chart-empty" class="graph-empty" hidden></p>
+              <div id="chart-legend" class="chart-legend"></div>
+            </div>
+          </section>
+        </div>
+
+        <aside class="right-column" aria-label="Analysis results">
+          <section class="panel summary-panel" aria-labelledby="metrics-title">
+            <div class="panel-head">
+              <span class="panel-icon"><i data-icon="activity"></i></span>
+              <div><h2 id="metrics-title">Rep measurements</h2><p id="rep-subtitle">At the bottom of the squat</p></div>
+            </div>
+            <div class="summary-body">
+              <div class="rep-list" id="reps" aria-label="Select repetition"></div>
+              <div id="metrics" class="metrics" aria-live="polite"></div>
+              <details id="more-metrics"><summary>More measurements <i data-icon="chevron"></i></summary><dl id="secondary-metrics"></dl></details>
+            </div>
+          </section>
+
+          <section class="panel observations-panel" aria-labelledby="observations-title">
+            <div class="panel-head">
+              <span class="panel-icon insight-icon"><i data-icon="message"></i></span>
+              <div><h2 id="observations-title">Technique notes</h2><p id="observations-subtitle">Review the frames behind each note</p></div>
+            </div>
+            <div id="observations" class="observations"></div>
+          </section>
+
+          <div class="summary-actions">
+            <button class="button secondary" id="export-clip"><i data-icon="download"></i> Export</button>
+            <button class="button secondary" id="save-session"><i data-icon="bookmark"></i> Save session</button>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <section id="sessions-page" hidden>
+      <div class="intro">
+        <div><h1>Sessions<span class="accent">.</span></h1><p>Compare measurements from sets saved in this browser.</p></div>
+        <a class="button primary" href="#analyzer"><i data-icon="activity"></i> Back to analyzer</a>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span class="panel-icon"><i data-icon="library"></i></span><div><h2>Saved sets</h2><p>Select two sets to compare</p></div><button id="compare-sessions" class="button small secondary trailing" disabled>Compare sessions</button></div>
+        <div id="session-list" class="session-list"></div>
+      </div>
+      <section id="comparison" class="panel graph-panel" hidden>
+        <div class="panel-head"><span class="panel-icon"><i data-icon="chart"></i></span><div><h2>Session comparison</h2><p>First completed rep from each set</p></div></div>
+        <div id="comparison-results" class="comparison-results"></div>
+      </section>
+    </section>
+
+    <footer><span>Barline<span class="accent">.</span> <span class="footer-divider">/</span> Squat analysis</span><button class="text-button" id="about">About &amp; credits</button></footer>
+  </main>
+
+  <dialog id="guide-dialog">
+    <div class="dialog-head"><h2>Film a side-view set</h2><button class="icon-button close-dialog" type="button" aria-label="Close"><i data-icon="x"></i></button></div>
+    <ol class="guide-list">
+      <li><strong>Set the phone at hip height.</strong> Level the camera and point it directly at the end of the barbell, perpendicular to your direction of movement.</li>
+      <li><strong>Keep the camera still.</strong> Use a tripod and the regular lens. Leave space around your head, feet, and the plate throughout the lift.</li>
+      <li><strong>Show the full set.</strong> Start with a clear standing frame after the walkout. Finish standing. Use good light and keep the nearest joints visible.</li>
+      <li><strong>Mark the center of the near plate.</strong> If you know the diameter, enter it and mark the outer rim of that same plate to calibrate distances.</li>
+    </ol>
+    <p class="dialog-note">Use a short clip, up to 45 seconds for analysis. H.264 MP4 works across the widest range of devices.</p>
+    <button class="button primary upload-trigger"><i data-icon="upload"></i> Upload video</button>
+  </dialog>
+
+  <dialog id="tools-dialog">
+    <div class="dialog-head"><div><h2>Tracking tools</h2><p>Set the view and mark points on the video.</p></div><button class="icon-button close-dialog" type="button" aria-label="Close"><i data-icon="x"></i></button></div>
+    <div class="form-grid">
+      <label>Visible body side<select id="body-side"><option value="auto">Auto</option><option value="left">Lifter’s left</option><option value="right">Lifter’s right</option></select></label>
+      <label>Facing direction<select id="facing"><option value="auto">Auto</option><option value="left">Screen left</option><option value="right">Screen right</option></select></label>
+      <label>Frame rate (fps)<input id="fps" type="number" min="10" max="240" step=".001" value="25"></label>
+      <label>Plate diameter (mm)<input id="plate-size" type="number" min="50" max="1000" step="1" placeholder="e.g. 450"></label>
+    </div>
+    <label class="check-line"><input id="side-view" type="checkbox"> Camera is level and directly side-on</label>
+    <p class="dialog-note" id="tools-status"></p>
+    <div class="tools-group">
+      <button class="button secondary" id="mark-bar"><i data-icon="crosshair"></i> Mark plate center</button>
+      <button class="button secondary" id="mark-rim"><i data-icon="ruler"></i> Calibrate from rim</button>
+      <button class="button secondary" id="mark-foot"><i data-icon="foot"></i> Set midfoot</button>
+    </div>
+    <div class="joint-row"><label for="joint-select">Joint to correct</label><select id="joint-select" aria-label="Joint to correct"><option value="shoulder">Shoulder</option><option value="hip">Hip</option><option value="knee">Knee</option><option value="ankle">Ankle</option><option value="heel">Heel</option><option value="toe">Toe</option><option value="elbow">Elbow</option><option value="wrist">Wrist</option></select><button class="button secondary" id="mark-joint">Place joint</button></div>
+    <div class="dialog-actions">
+      <button class="button text-button" id="undo-point"><i data-icon="undo"></i> Undo last edit</button>
+      <button class="button primary" id="run-analysis"><i data-icon="activity"></i> Analyze video</button>
+    </div>
+  </dialog>
+
+  <dialog id="save-dialog">
+    <form id="session-form">
+      <div class="dialog-head"><div><h2>Save session</h2><p>Store measurements in this browser.</p></div><button class="icon-button close-dialog" type="button" aria-label="Close"><i data-icon="x"></i></button></div>
+      <div class="form-grid">
+        <label>Exercise<input name="exercise" required maxlength="80" value="High-bar squat"></label>
+        <label>Date<input name="date" type="date" required></label>
+        <label>Load (kg)<input name="weight" type="number" min="0" step=".1" placeholder="Optional"></label>
+        <label>Repetitions<input name="reps" type="number" min="1" step="1" required></label>
+        <label>RPE<input name="rpe" type="number" min="1" max="10" step=".5" placeholder="Optional"></label>
+      </div>
+      <label class="check-line"><input name="keepVideo" type="checkbox"> Keep a local copy of the video</label>
+      <div class="dialog-actions"><button type="submit" class="button primary"><i data-icon="bookmark"></i> Save session</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="export-dialog">
+    <div class="dialog-head"><h2>Export measurements</h2><button class="icon-button close-dialog" type="button" aria-label="Close"><i data-icon="x"></i></button></div>
+    <p class="dialog-note">JSON includes rep summaries and sampled data. CSV includes frame-level measurements and tracking confidence.</p>
+    <div class="dialog-actions"><button class="button secondary export-format" data-format="json">Download JSON</button><button class="button primary export-format" data-format="csv">Download CSV</button></div>
+  </dialog>
+
+  <dialog id="about-dialog">
+    <div class="dialog-head"><h2>About Barline</h2><button class="icon-button close-dialog" type="button" aria-label="Close"><i data-icon="x"></i></button></div>
+    <p>Barline estimates 2D movement from one camera. Oblique footage, movement of the camera, loose clothing, and blocked joints can change the results. Use the measurements to review the video and compare sets filmed from the same angle.</p>
+    <p>Plate tracking adapts <a href="https://github.com/justinbischoff/bar-path" target="_blank" rel="noopener">Bar Path</a> (MIT). Pose estimation uses <a href="https://github.com/google-ai-edge/mediapipe-samples" target="_blank" rel="noopener">MediaPipe</a> (Apache 2.0).</p>
+    <p>Sample footage by Antoni Shkraba via <a href="https://www.pexels.com/video/a-man-working-out-in-the-gym-4921641/" target="_blank" rel="noopener">Pexels</a>, edited for length and framing.</p>
+    <a class="button secondary" href="./README.md" download><i data-icon="download"></i> Setup and limitations</a>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>
