@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { canFollow, createTracker, follow, mergeTracks } from '../js/tracker.js';
-import { suggestPlateCenter } from '../js/plate-center.js';
+import { plateCandidateForPose, plateMovesWithLifter, suggestPlateCenter } from '../js/plate-center.js';
 
 function image(targets = [], bright = true) {
   const w = 200;
@@ -78,4 +78,40 @@ test('suggestion rejects round gym objects ahead of or too far above the shoulde
   const behind = suggestPlateCenter(discs([[74, 80], [125, 80]]), hint, null, anatomy);
   assert.ok(behind && Math.abs(behind.x - 74) < 2);
   assert.equal(suggestPlateCenter(discs([[90, 45]]), hint, null, anatomy), null);
+});
+
+test('automatic bootstrap needs corresponding plate and body motion at consistent radius', () => {
+  const pose = (dy, v = .98) => {
+    const points = Array(33).fill(null);
+    const locations = { 12: [90, 62], 24: [92, 112], 26: [92, 132], 28: [92, 150],
+      30: [83, 151], 32: [111, 152] };
+    for (const [i, [x, y]] of Object.entries(locations)) points[i] = { x, y: y + dy, v };
+    return points;
+  };
+  const settings = { side: 'right', facing: 'right' };
+  const before = plateCandidateForPose(discs([[76, 62]]), 1, pose(0), settings);
+  assert.ok(before);
+  const after = plateCandidateForPose(discs([[76, 73]]), 1, pose(11), settings, { prior: before });
+  assert.ok(after);
+  const first = { ...before, t: 0 };
+  const second = { ...after, t: .24 };
+  assert.ok(plateMovesWithLifter(first, second));
+  assert.equal(plateMovesWithLifter(first, { ...second, y: before.y }), false);
+  assert.equal(plateMovesWithLifter(first, { ...second, radius: before.radius * .7 }), false);
+  assert.equal(plateMovesWithLifter(first, { ...second, shoulderY: before.shoulderY }), false);
+  assert.equal(plateMovesWithLifter(first, { ...second, t: 1.4 }), false);
+  assert.equal(plateCandidateForPose(discs([[76, 62]]), 1, pose(0, .45), settings), null);
+});
+
+test('dormant tracking can re-enter near its verified appearance without inventing the gap', () => {
+  const seed = { x: 70, y: 80 };
+  const shoulder = { x: 90, y: 72 };
+  const tracker = createTracker(seed, image([[70, 80]]), 1, null, shoulder);
+  for (let i = 0; i < 21; i++) assert.equal(follow(tracker, image(), 1, { x: 90, y: 111 }, i * .08), null);
+  const appears = image([[71, 81]]);
+  assert.equal(canFollow(tracker, { x: 90, y: 130 }, 1, 2), false);
+  assert.equal(follow(tracker, appears, 1, { x: 91, y: 73 }, 2), null);
+  const point = follow(tracker, appears, 1, { x: 91, y: 73 }, 2.08);
+  checkPoint(point, 71, 81);
+  assert.equal(point.recovered, true);
 });

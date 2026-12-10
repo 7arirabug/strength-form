@@ -175,12 +175,25 @@ export function plot(canvas, series, options = {}) {
     for (let i = 0; i < mapped.length; i++) {
       if (mapped[i] && !mapped[i - 1] && !mapped[i + 1]) dot(ctx, mapped[i], 2.5, entry.color);
     }
+    for (const point of entry.markers ?? []) {
+      dot(ctx, { x: px(point.x), y: py(point.y) }, 4, '#fff', entry.color);
+    }
   }
   return { start: x0, end: x1, left: px(x0), right: px(x1) };
 }
 
 export function chartData(samples, analysis, selected, mode) {
   const reps = selected ? [selected] : analysis.reps.length ? analysis.reps : [null];
+  if (mode === 'velocity') {
+    const series = reps.map(rep => {
+      const index = analysis.reps.indexOf(rep);
+      const points = rep?.velocity?.profile?.map(p => ({ x: p.t - rep.start, y: p.value })) ?? [];
+      const sticking = rep?.velocity?.sticking;
+      return { points, markers: sticking ? [{ x: sticking.time - rep.start, y: sticking.value }] : [],
+        color: PALETTE[Math.max(0, index) % PALETTE.length], label: `Rep ${index + 1}` };
+    }).filter(s => s.points.length);
+    return { series, unit: ' m/s', spatial: false, zero: true };
+  }
   const spatial = mode === 'path';
   const isBar = spatial || mode === 'bar';
   const hipMovement = mode === 'hipX';

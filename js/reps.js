@@ -37,7 +37,7 @@ function phases(segment, leg) {
       const hipDropped = !hipChange
         ? frame.knee - extended.knee >= 22
         : Number.isFinite(frame.hipY) && Number.isFinite(extended.hipY) && frame.hipY - extended.hipY >= hipChange;
-      if (extended.knee >= 10 && frame.knee - extended.knee >= REVERSAL_FLEXION && hipDropped) {
+      if (frame.knee - extended.knee >= REVERSAL_FLEXION && hipDropped) {
         if (reversalStart && consecutive(reversalStart, frame)) {
           reversal = reversalStart;
           break;

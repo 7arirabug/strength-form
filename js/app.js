@@ -1,11 +1,11 @@
 import { icon } from './icons.js';
 import { scanVideo, MAX_SECONDS } from './analyze.js';
-import { angle, apparentSide, CLEAR, closestTime, clamp, distance, JOINTS, median, usable } from './geometry.js';
+import { closestTime, clamp, distance, JOINTS, median } from './geometry.js';
 import { SQUAT, observations } from './squat.js';
 import { chartData, paintOverlay, plot } from './draw.js';
 import { measureFrameRate, seek, waitVideo } from './video.js';
 import { strongBar } from './bar-measurements.js';
-import { suggestPlateCenter } from './plate-center.js';
+import { plateCandidateForPose } from './plate-center.js';
 import { grayFrame } from './tracker.js';
 import { getPoseModel, estimatePose } from './pose.js';
 import { deleteLift, getBlob, getLift, listLifts, saveLift } from './storage.js';
@@ -80,6 +80,7 @@ const velocityLabel = {
   'needs-calibration': 'Calibrate the plate to estimate velocity',
   'incomplete-ascent': 'Ascent boundaries are uncertain',
   'limited-tracking': 'Continuous, confident plate tracking needed',
+  'unconfirmed-plate': 'Confirm the plate center and analyze again',
   'no-clear-rise': 'Vertical rise is too small to estimate',
   'needs-rescan': 'Analyze again after tracking edits',
 };
@@ -143,12 +144,15 @@ function updateChart() {
   const missingView = !state.settings.view && !['bar', 'path'].includes(mode);
   const hasData = !missingView && data.series.some(s => s.points.some(Boolean));
   $('chart-empty').hidden = hasData;
-  $('chart-empty').textContent = missingView ? 'Confirm a side-on view to chart joint angles.'
-    : 'Analyze a clip with visible tracking points to plot its movement.';
+  $('chart-empty').textContent = missingView ? 'Confirm a side-on view before charting this measurement.'
+    : mode === 'velocity' ? velocityLabel[rep?.velocity?.reason] ??
+      'Calibrate the plate and track a clear ascent to plot velocity.'
+      : 'Analyze a clip with visible tracking points to plot its movement.';
   const relative = state.analysis.midfoot !== null;
   $('graph-subtitle').textContent = mode === 'path' ? 'Plate center traced against vertical travel'
     : mode === 'bar' ? relative ? 'Horizontal travel relative to midfoot' : 'Horizontal travel relative to the first tracked point'
-    : mode === 'hipX' ? 'Hip center relative to the start of each rep' : 'Estimated 2D angles throughout the repetition';
+    : mode === 'velocity' ? 'Estimated vertical speed during ascent'
+      : mode === 'hipX' ? 'Hip center relative to the start of each rep' : 'Estimated 2D angles throughout the repetition';
   chartMapping = plot(chart, hasData ? data.series : [], {
     ...data, cursor: rep ? video.currentTime - rep.start : state.analysis.reps.length ? null : video.currentTime,
   });
@@ -162,6 +166,7 @@ function updateChart() {
       row.prepend(line);
       legend.append(row);
     }
+    if (mode === 'velocity' && data.series.some(s => s.markers.length)) legend.append(make('span', '', 'Ring = possible sticking point'));
     if ((mode === 'bar' && relative) || mode === 'hipX') legend.append(make('span', '', state.analysis.direction ? 'Positive = forward' : 'Positive = screen right'));
   }
 }
@@ -212,15 +217,19 @@ function updateResults() {
     ? Math.max(...completed.map(r => r.depth)) - Math.min(...completed.map(r => r.depth)) : null;
   const velocities = (rep ? [rep] : completed).map(r => r.velocity).filter(v => Number.isFinite(v?.average) && (rep || !v.partial));
   const velocityStatus = rep
-    ? velocityLabel[rep.velocity?.reason] ?? (rep.velocity?.partial ? 'Observed rise before reversal' : 'Estimated vertical velocity')
+    ? velocityLabel[rep.velocity?.reason] ?? (rep.velocity?.partial ? 'Observed initial rise' : 'Estimated vertical velocity')
     : velocities.length ? `Median of ${velocities.length} measured ${velocities.length === 1 ? 'rep' : 'reps'}`
       : state.analysis.scale ? 'No complete reps with reliable velocities' : velocityLabel['needs-calibration'];
+  const lossRep = rep ?? completed.findLast(r => Number.isFinite(r.velocity.lossPct));
+  const loss = Number.isFinite(lossRep?.velocity?.lossPct)
+    ? `${lossRep.velocity.lossPct.toFixed(1)}% · vs Rep ${lossRep.velocity.referenceRep}` : '—';
   const secondary = [
     ['Hip flexion', degree(data('hip'))], ['Ankle dorsiflexion', degree(data('ankle'))],
-    ['Descent', seconds(data('descent'))], [rep?.reversalTime != null ? 'Rise before reversal' : 'Ascent', seconds(data('ascent'))],
+    ['Descent', seconds(data('descent'))], [rep?.velocity?.partial || rep?.reversalTime != null || rep?.barDropTime != null ? 'Initial rise' : 'Ascent', seconds(data('ascent'))],
     ['Avg. concentric velocity', speed(median(velocities.map(v => v.average)))],
     ['Peak concentric velocity', speed(median(velocities.map(v => v.peak)))],
     ['Velocity basis', velocityStatus],
+    [rep ? 'Velocity loss' : 'Velocity loss · latest comparable rep', loss],
     ['Forward of midfoot', length(data('forward'))], ['Behind midfoot', length(data('backward'))],
     ['Backward travel on ascent', length(data('drift'))],
     ['Hip forward from start', length(data('hipForward'), null)], ['Hip backward from start', length(data('hipBackward'), null)],
@@ -231,6 +240,9 @@ function updateResults() {
   $('secondary-metrics').replaceChildren(...secondary.flatMap(([label, value]) => [make('dt', '', label), make('dd', '', value)]));
   const notes = rep ? observations(state.analysis, rep) : reps.flatMap((r, index) => observations(state.analysis, r)
     .filter(n => n.type !== 'measured').map(n => ({ ...n, title: `Rep ${index + 1} · ${n.title}` })));
+  if (Number.isFinite(state.analysis.automaticPlateTime)) notes.unshift({ type: 'limited', title: 'Provisional automatic plate path',
+    detail: 'Check the plate on this frame. Mark its center in Tracking tools and analyze again to unlock bar measurements.',
+    time: state.analysis.automaticPlateTime });
   if (state.stale) notes.unshift({ type: 'limited', title: 'Re-run the plate tracker',
     detail: 'The current path predates the latest plate-center or frame-rate edit.' });
   if (state.poseError) notes.unshift({ type: 'limited', title: 'Pose model unavailable',
@@ -243,7 +255,7 @@ function updateResults() {
       : 'Review landmark visibility and use a side-on clip that shows the movement clearly.',
   } : {
     type: 'limited', title: 'Ready to analyze',
-    detail: 'Mark the near plate center in Tracking tools, then run the analysis.',
+    detail: 'Analyze a side-view clip to look for the plate, or mark its center in Tracking tools.',
   });
   $('observations').replaceChildren(...notes.map(note => {
     const item = make(Number.isFinite(note.time) && videoReady() ? 'button' : 'div', `note-row ${note.type}`);
@@ -428,7 +440,7 @@ function updateTools() {
   $('plate-size').value = state.calibration?.diameterMm ?? '';
   const count = state.anchors.length;
   const rate = state.estimated ? ' Frame rate is estimated. Enter the recording rate if known.' : '';
-  $('tools-status').textContent = `${count ? `${count} plate ${count === 1 ? 'point' : 'points'} marked.` : 'Mark the plate center on a clear frame to trace the bar.'}${rate}`;
+  $('tools-status').textContent = `${count ? `${count} plate ${count === 1 ? 'point' : 'points'} marked.` : 'Analyze a side-view clip to look for the plate, or mark its center on a clear frame.'}${rate}`;
   $('undo-point').disabled = !state.edits.length;
   $('suggest-bar').disabled = !videoReady() || busy();
   $('run-analysis').disabled = !videoReady() || busy() || duration() > MAX_SECONDS;
@@ -539,25 +551,11 @@ async function suggestCenter() {
     const sample = closestTime(state.samples, position);
     const pose = sample?.pose && Math.abs(sample.t - position) <= .075
       ? sample.pose : estimatePose(await getPoseModel(), canvas, video.videoWidth, video.videoHeight, .08);
-    const index = side === 'auto' ? apparentSide([{ pose }]) : side === 'left' ? 0 : 1;
-    const shoulder = pose?.[JOINTS.shoulder[index]];
-    const hip = pose?.[JOINTS.hip[index]];
-    const knee = pose?.[JOINTS.knee[index]];
-    const ankle = pose?.[JOINTS.ankle[index]];
-    const heel = pose?.[JOINTS.heel[index]];
-    const toe = pose?.[JOINTS.toe[index]];
-    const facing = $('facing').value;
-    const footAxis = usable(heel) && usable(toe) ? toe.x - heel.x : 0;
-    const direction = facing === 'left' ? -1 : facing === 'right' ? 1 : Math.abs(footAxis) >= 6 ? Math.sign(footAxis) : 0;
-    const upright = angle(hip, knee, ankle) >= 145;
-    if (shoulder?.v >= CLEAR && hip?.v >= CLEAR && direction && upright) {
-      const local = p => ({ x: p.x * ratio, y: p.y * ratio });
-      const reference = Number.isFinite(sample?.t) && Math.abs(sample.t - position) < .045 && strongBar(sample.bar)
-        ? local(sample.bar) : null;
-      const match = suggestPlateCenter(grayFrame(ctx, canvas.width, canvas.height), local(shoulder),
-        state.calibration?.radius * ratio, { direction, torsoLength: distance(shoulder, hip) * ratio, reference });
-      if (match) suggestion = { x: match.x / ratio, y: match.y / ratio };
-    }
+    const reference = Number.isFinite(sample?.t) && Math.abs(sample.t - position) < .045 && strongBar(sample.bar)
+      ? sample.bar : null;
+    const match = plateCandidateForPose(grayFrame(ctx, canvas.width, canvas.height), ratio, pose,
+      { side, facing: $('facing').value }, { reference, expectedRadius: state.calibration?.radius });
+    if (match) suggestion = { x: match.x, y: match.y };
   } catch (error) {
     console.warn('Plate suggestion unavailable', error);
   } finally {
@@ -650,7 +648,8 @@ async function runAnalysis() {
   try {
     const result = await scanVideo(video, {
       anchors: state.anchors, corrections: state.corrections, fps: state.fps, signal: controller.signal, progress,
-      plateDiameter: state.calibration?.radius * 2, previous: state.stale && !state.poseError ? state.samples : null,
+      plateDiameter: state.calibration ? state.calibration.radius * 2 : undefined,
+      autoPlate: state.settings, previous: state.stale && !state.poseError ? state.samples : null,
     });
     state.samples = result.samples;
     state.poseError = result.poseError;
@@ -662,6 +661,7 @@ async function runAnalysis() {
     const rep = currentRep();
     await seek(video, rep?.bottom ?? position);
     notify(state.anchors.length ? `Analysis complete · ${state.analysis.coverage}% plate coverage`
+      : Number.isFinite(state.analysis.automaticPlateTime) ? 'Provisional plate path found. Check the center before measuring.'
       : 'Pose analysis complete. Mark the plate center to trace the bar.');
   } catch (error) {
     try { await seek(video, position); } catch { /* Let the video controls recover. */ }
@@ -737,30 +737,34 @@ function download(data, type, filename) {
 function exportMeasurements(format) {
   const record = exportRecord ?? recordCurrent();
   const analysis = SQUAT.measure(record.samples, { ...record.settings, trackingStale: record.stale });
-  const { reps, frames, midfoot, scale, direction, coverage, quality } = analysis;
+  const { reps, frames, midfoot, scale, direction, coverage, quality, automaticPlateTime } = analysis;
   const filename = `barline-${record.date ?? 'analysis'}.${format}`;
   if (format === 'json') {
     const repSummaries = reps.map(({ bottomFrame, ...r }, i) => ({ ...r, observations: observations(analysis, reps[i]) }));
-    download(JSON.stringify({ ...record, analysis: { reps: repSummaries, midfoot, scale, direction, coverage, quality } }, null, 2),
+    download(JSON.stringify({ ...record, analysis: { reps: repSummaries, midfoot, scale, direction, coverage, quality, automaticPlateTime } }, null, 2),
       'application/json', filename);
   } else {
     const columns = ['time_s', 'rep', 'plate_x_px', 'plate_y_px', 'plate_match', 'plate_manual',
       'midfoot_x_px', 'horizontal_from_midfoot_px', 'horizontal_from_midfoot_cm', 'depth_below_knee_px',
       'knee_flex_deg', 'hip_flex_deg', 'torso_inclination_deg', 'ankle_dorsiflex_deg', 'heel_above_toe_px', 'hip_x_px',
-      'rep_status', 'rep_avg_concentric_m_s', 'rep_peak_concentric_m_s', 'rep_peak_velocity_time_s', 'rep_velocity_partial'];
+      'rep_status', 'rep_avg_concentric_m_s', 'rep_peak_concentric_m_s', 'rep_peak_velocity_time_s', 'rep_velocity_partial',
+      'concentric_velocity_m_s', 'rep_velocity_loss_pct', 'rep_velocity_reference', 'rep_sticking_time_s', 'plate_provisional'];
+    const velocityByTime = new Map(reps.flatMap(r => (r.velocity.profile ?? []).map(p => [p.t, p.value])));
     const rows = record.samples.map((f, index) => {
       const indexInSet = reps.findIndex(r => f.t >= r.start && f.t <= r.end);
       const rep = reps[indexInSet];
       const velocity = rep?.velocity;
       const b = f.bar;
       const frame = frames[index];
-      const drift = b && midfoot !== null && direction ? (b.x - midfoot) * direction : null;
+      const drift = b && !b.provisional && midfoot !== null && direction ? (b.x - midfoot) * direction : null;
       const view = record.settings.view;
       const row = [f.t, rep ? indexInSet + 1 : null, b?.x, b?.y, b?.score, b ? Number(Boolean(b.manual)) : null,
         midfoot, drift, drift !== null && scale ? drift * scale : null, view ? frame.depth : null,
         view ? frame.knee : null, view ? frame.hip : null, view ? frame.torso : null, view ? frame.ankle : null, view ? frame.heel : null, view ? frame.hipX : null,
         rep?.status, velocity?.average, velocity?.peak, velocity?.peakTime,
-        velocity?.partial == null ? null : Number(velocity.partial)];
+        velocity?.partial == null ? null : Number(velocity.partial),
+        velocityByTime.get(f.t), velocity?.lossPct, velocity?.referenceRep, velocity?.sticking?.time,
+        b ? Number(Boolean(b.provisional)) : null];
       return row.map(value => typeof value === 'string' ? value : Number.isFinite(value) ? Number(value.toFixed(5)) : '').join(',');
     });
     download([columns.join(','), ...rows].join('\r\n'), 'text/csv;charset=utf-8', filename);
@@ -1010,7 +1014,7 @@ chart.addEventListener('click', event => {
   const { start, end, left, right } = chartMapping;
   const x = event.clientX - chart.getBoundingClientRect().left;
   const ratio = clamp((x - left) / (right - left || 1), 0, 1);
-  jump((rep?.start ?? 0) + start + ratio * (end - start));
+  reviewFrame((rep?.start ?? 0) + start + ratio * (end - start));
 });
 $('save-session').onclick = openSave;
 $('session-form').onsubmit = submitSession;

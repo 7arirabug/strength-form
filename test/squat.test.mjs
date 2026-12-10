@@ -153,3 +153,32 @@ test('stale and low-coverage tracking suppress unreliable movement estimates', (
   const sparse = sample.samples.map((f, index) => ({ ...f, bar: index % 4 ? null : f.bar }));
   assert.ok(analyzeSquat(sparse, settings).reps.every(r => r.excursion === null && r.drift === null));
 });
+
+test('a persistent bar drop before the lifter stands is an interrupted loaded attempt', () => {
+  const frames = motion(complete);
+  const released = [[1.60, 155], [1.92, 113], [2.16, 151], [2.80, 151]];
+  for (const f of frames) {
+    if (f.t >= 1.60) f.bar.y = curve(released, f.t);
+  }
+  const analysis = analyzeSquat(frames, settings);
+  const [rep] = analysis.reps;
+  assert.equal(rep.status, 'interrupted');
+  assert.equal(rep.endReason, 'bar-drop');
+  assert.ok(rep.ascentEnd < rep.barDropTime && rep.barDropTime < rep.end);
+  assert.equal(rep.velocity.partial, true);
+  assert.equal(observations(analysis, rep).find(n => n.title === 'Bar dropped before standing').time, rep.barDropTime);
+
+  const uncertain = frames.map(f => f.t >= 1.92 ? { ...f, bar: { ...f.bar, score: .70 } } : f);
+  assert.equal(analyzeSquat(uncertain, settings).reps[0].status, 'complete');
+});
+
+test('the provisional path keeps pose results and gates calibrated values and drift', () => {
+  const frames = motion(complete).map((f, index) => ({ ...f, bar: { ...f.bar, provisional: true, automaticSeed: index === 3 } }));
+  const analysis = analyzeSquat(frames, settings);
+  assert.equal(analysis.automaticPlateTime, .24);
+  assert.equal(analysis.quality, 'Provisional path');
+  assert.equal(analysis.reps[0].status, 'complete');
+  assert.equal(analysis.reps[0].velocity.reason, 'unconfirmed-plate');
+  assert.equal(analysis.reps[0].excursion, null);
+  assert.equal(analysis.reps[0].drift, null);
+});

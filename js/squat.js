@@ -1,6 +1,6 @@
 import { angle, apparentSide, CLEAR, distance, jointsAt, median, percent, usable } from './geometry.js';
 import { detectReps } from './reps.js';
-import { backwardDrift, concentricVelocity, strongBar } from './bar-measurements.js';
+import { backwardDrift, concentricVelocity, droppedBar, strongBar, velocityLoss } from './bar-measurements.js';
 
 export const SQUAT = {
   name: 'High-bar squat',
@@ -29,6 +29,7 @@ function measureFrame(joints, direction) {
 
 function trackQuality(points, count, manual) {
   if (!count || !points.length) return 'Unavailable';
+  if (points.every(p => p.provisional)) return 'Provisional path';
   const strong = points.filter(strongBar).length;
   if (points.length / count < .8 || strong / points.length < .8) return 'Limited tracking';
   return manual ? 'Anchored path' : 'Good coverage';
@@ -63,6 +64,8 @@ function characterizeRep(rep, frames, points, context) {
   const { direction, midfoot, scale, leg, baselineHeel, baselineToe, footLength, trackingStale } = context;
   const pose = frames.filter(f => f.t >= rep.start && f.t <= rep.end);
   const tracked = points.filter(f => f.t >= rep.start && f.t <= rep.end);
+  const drop = !trackingStale && droppedBar(tracked, rep, leg, scale);
+  if (drop) rep = { ...rep, status: 'interrupted', endReason: 'bar-drop', barDropTime: drop.time, ascentEnd: drop.highestTime };
   const valid = tracked.filter(f => f.bar);
   const quality = trackQuality(valid.map(f => f.bar), tracked.length, valid.some(f => f.bar.manual));
   const usablePath = !trackingStale && (quality === 'Good coverage' || quality === 'Anchored path');
@@ -74,7 +77,9 @@ function characterizeRep(rep, frames, points, context) {
     ? Math.max(...valid.map(f => f.bar.x)) - Math.min(...valid.map(f => f.bar.x)) : null;
   const ascent = rep.ascentStart === null ? [] : tracked.filter(f => f.t >= rep.ascentStart && f.t <= rep.ascentEnd);
   const drift = usablePath ? backwardDrift(ascent, direction) : null;
-  const velocity = trackingStale ? { reason: 'needs-rescan' } : concentricVelocity(tracked, rep, scale);
+  const velocity = trackingStale ? { reason: 'needs-rescan' }
+    : valid.some(f => f.bar.provisional) ? { reason: 'unconfirmed-plate' }
+      : concentricVelocity(tracked, rep, scale);
   const travelEdge = valid.length ? valid.reduce(([left, right], f) => [
     f.bar.x < left.bar.x ? f : left, f.bar.x > right.bar.x ? f : right,
   ], [valid[0], valid[0]]) : [];
@@ -104,7 +109,7 @@ function characterizeRep(rep, frames, points, context) {
   const trackingTime = tracked.find(f => !strongBar(f.bar))?.t ?? null;
   return { ...rep, depth: bottom.depth, depthQuality, knee: bottom.knee, hip: bottom.hip,
     ankle: bottom.ankle, torso: bottom.torso, descent: rep.startKnown ? rep.bottom - rep.start : null,
-    ascent: rep.ascentStart !== null && (rep.endReason === 'standing' || rep.reversalTime !== null)
+    ascent: rep.ascentStart !== null && (rep.endReason === 'standing' || rep.reversalTime !== null || drop)
       ? rep.ascentEnd - rep.ascentStart : null,
     quality, coverage: percent(valid.length, tracked.length), excursion, forward, backward,
     hipForward: hipOffsets.length ? Math.max(...hipOffsets) : null,
@@ -142,10 +147,11 @@ export function analyzeSquat(samples, settings) {
     baselineHeel: median(visibleFeet.map(f => f.heel)), baselineToe: median(visibleFeet.map(f => f.toe)),
   };
   const reps = view ? detectReps(frames, leg).map(rep => characterizeRep(rep, frames, samples, context)) : [];
+  velocityLoss(reps);
   const bar = samples.filter(f => f.bar);
   const coverage = percent(bar.length, samples.length);
   return { reps, frames, side: selectedSide, direction: context.direction, midfoot, leg,
-    coverage, scale, quality: trackQuality(bar.map(f => f.bar), samples.length, bar.some(f => f.bar.manual)) };
+    coverage, scale, automaticPlateTime: bar.find(f => f.bar.automaticSeed)?.t ?? null, quality: trackQuality(bar.map(f => f.bar), samples.length, bar.some(f => f.bar.manual)) };
 }
 
 export function observations(analysis, rep) {
@@ -154,6 +160,10 @@ export function observations(analysis, rep) {
   if (!rep) return notes;
   if (rep.status === 'aborted') notes.push({ type: 'review', title: 'Shallow attempt',
     detail: 'The lifter returned upright after a short descent. Review whether the shorter range was intentional.', time: rep.bottom });
+  if (Number.isFinite(rep.barDropTime)) notes.push({ type: 'review', title: 'Bar dropped before standing',
+    detail: 'The tracked plate fell after an initial rise and stayed below its starting height as the lifter stood. Review whether the bar landed on safeties.', time: rep.barDropTime });
+  if (rep.velocity?.sticking) notes.push({ type: 'review', title: 'Possible sticking point',
+    detail: `The bar slowed to about ${rep.velocity.sticking.value.toFixed(2)} m/s before speeding up again. Review the marked point on the velocity curve.`, time: rep.velocity.sticking.time });
   if (rep.reversalTime !== null) notes.push({ type: 'review',
     title: rep.status === 'interrupted' ? 'Possible failed ascent' : 'Ascent reversed before standing',
     detail: 'The knees bent again and the hips dropped after an initial rise. Review the reversal.', time: rep.reversalTime });
